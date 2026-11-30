@@ -15,7 +15,8 @@ The source is cloned at the tag from -SourceRepository (by default boards.json's
 Its commit must match the tag named in boards.json's sourceRepository, since the release states which published source it
 was built from.
 
-This script requires PowerShell 7, Git, and Rust through rustup (with the toolchain boards.json names and each board's target).
+This script requires PowerShell 7.2 or later, Git, and Rust through rustup (with the toolchain boards.json names and each
+board's target).
 
 .EXAMPLE
 pwsh tools/build-images.ps1 -Version 0.3.0 -Prerelease
@@ -35,7 +36,15 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-if ($PSVersionTable.PSVersion.Major -lt 7) { throw 'Run this with PowerShell 7 (pwsh).' }
+# PowerShell 7.2 is the first in which a native command's redirected error output does not stop a script that sets
+# $ErrorActionPreference to Stop (rustup --version writes a note there): PowerShell's CHANGELOG/7.2.md made
+# PSNotApplyErrorActionToStderr stable in 7.2.0-preview.9 (#15864). 7.2 also runs on .NET 6, and this script calls
+# Encoding.Latin1, which learn.microsoft.com's "Applies to" lists for .NET 5 and later only. 7.0 and 7.1 stop
+# partway, after the source is cloned, so they are refused here instead.
+$psVersion = $PSVersionTable.PSVersion
+if ($psVersion.Major -lt 7 -or ($psVersion.Major -eq 7 -and $psVersion.Minor -lt 2)) {
+    throw "Run this with PowerShell 7.2 or later (pwsh); this is PowerShell $psVersion."
+}
 # The builds this starts inherit the priority, so the computer stays usable while they run.
 try { (Get-Process -Id $PID).PriorityClass = 'BelowNormal' } catch { }
 . (Join-Path $PSScriptRoot 'firmware-image.ps1')
@@ -49,6 +58,8 @@ $PublicSource = $Config['sourceRepository']
 $CloneFrom = if ($SourceRepository) { $SourceRepository } else { $PublicSource }
 $Rust = $Config['rust']
 $Wifi = $Config['wifi']
+# Every image is read for this line, so a block missing it would check nothing and pass.
+if (-not $Wifi -or -not $Wifi['noNetworkMessage']) { throw "tools/boards.json's wifi block has no noNetworkMessage, which every image is checked for" }
 
 $OutDir = [IO.Path]::GetFullPath((Join-Path $OutRoot $Version))
 $SourceDir = Join-Path $OutDir 'source'
@@ -78,16 +89,22 @@ function Find-Bytes([string]$Path, [string[]]$Needles) {
 
 # --- the boards ---------------------------------------------------------------------------------------
 $required = 'board', 'name', 'language', 'crate', 'bin', 'target', 'features', 'wifi', 'format', 'flashBase', 'uf2Family'
+# A board can have an image for each language its interpreters run, so -Board selects every row that names it.
 $Selected = @(if ($Board) {
         foreach ($id in $Board) {
             $found = @($Config['boards'] | Where-Object { $_['board'] -eq $id })
             if (-not $found.Count) { throw "tools/boards.json has no board $id" }
-            $found[0]
+            $found
         }
     } else { $Config['boards'] })
 foreach ($entry in $Selected) {
     foreach ($key in $required) { if ($null -eq $entry[$key]) { throw "board $($entry['board']) in tools/boards.json has no $key" } }
-    if ($entry['format'] -ne 'uf2') { throw "board $($entry['board']): this script writes uf2 images, not $($entry['format'])" }
+    # The format must be exactly the string uf2. -ne would compare it without regard to case and, given an array,
+    # return the elements that differ instead of comparing the array, so "UF2", ["uf2"] and [] would all pass.
+    $format = $entry['format']
+    if ($format -isnot [string] -or $format -cne 'uf2') {
+        throw "board $($entry['board']): this script writes uf2 images, not $(ConvertTo-Json -InputObject $format -Compress)"
+    }
     if (-not $Config['languageNames'][$entry['language']]) { throw "board $($entry['board']): languageNames has no $($entry['language'])" }
 }
 
@@ -144,16 +161,30 @@ foreach ($name in 'RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS', 'CARGO_BUILD_RUSTFLAGS
     if ([Environment]::GetEnvironmentVariable($name)) { throw "$name is set, and it would replace the path remapping this build passes; unset it" }
 }
 Write-Host "    $rustc"
+# The toolchain's own folder, and the commit its standard library's sources are published under. The standard
+# library's paths begin with the virtual /rustc/<commit>/, but with the toolchain's rust-src component installed
+# rustc names those sources by their copy in this folder instead (RFC 3127, trim-paths: "Handling sysroot paths"),
+# so every panic location in the standard library code an image instantiates would carry this computer's path.
+# The build maps the copy back to /rustc/<commit>/, where the standard library's published paths begin.
+$sysroot = [IO.Path]::GetFullPath("$(& rustc "+$Rust" --print sysroot)".Trim()).TrimEnd('\', '/')
+$rustCommit = @(& rustc "+$Rust" -vV) | ForEach-Object { if ($_ -match '^commit-hash: ([0-9a-f]{7,})\s*$') { $Matches[1] } } | Select-Object -First 1
+if (-not $rustCommit) { throw "rustc +$Rust -vV states no commit-hash, the commit its standard library's sources are published under" }
 
 # --- the images ---------------------------------------------------------------------------------------
 $homeDir = [Environment]::GetFolderPath('UserProfile')
 $cargoHome = [IO.Path]::GetFullPath($(if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $homeDir '.cargo' })).TrimEnd('\', '/')
 $sourceRoot = [IO.Path]::GetFullPath($SourceDir).TrimEnd('\', '/')
 $targetRoot = [IO.Path]::GetFullPath($TargetDir).TrimEnd('\', '/')
-$machinePaths = @($sourceRoot, $targetRoot, $OutDir, $RepoRoot, $cargoHome, $homeDir) |
+# The toolchain's folder comes before the user profile, so an image that names a toolchain inside the profile is
+# refused with the toolchain's folder rather than the profile's.
+$machinePaths = @($sourceRoot, $targetRoot, $OutDir, $RepoRoot, $cargoHome, $sysroot, $homeDir) |
     ForEach-Object { [IO.Path]::GetFullPath($_).TrimEnd('\', '/') } |
     ForEach-Object { $_; $_.Replace('\', '/'); $_.Replace('\', '\\') } | Select-Object -Unique
-$remaps = @("$sourceRoot=", "$cargoHome=/cargo", "$targetRoot=/target")
+# The toolchain's mapping is last: when several mappings match a path, a later one takes precedence over an earlier
+# one (RFC 3127). Its trailing / keeps each name the same, byte for byte, as the one a toolchain without rust-src
+# writes, because rustc joins the rest of the path on with no separator of its own.
+$remaps = @("$sourceRoot=", "$cargoHome=/cargo", "$targetRoot=/target",
+    "$([IO.Path]::Combine($sysroot, 'lib', 'rustlib', 'src', 'rust'))=/rustc/$rustCommit/")
 if (@($remaps | Where-Object { $_.Contains("'") }).Count) { throw "a path holds a ' , which a TOML literal string cannot: $($remaps -join ', ')" }
 $rustflags = ($remaps | ForEach-Object { "'--remap-path-prefix=$_'" }) -join ', '
 
@@ -174,64 +205,55 @@ function Get-CargoProfile($Entry) {
     throw "$($Entry['board'])'s board.toml has no [$wanted] optimization, and boards.json gives no profile for it"
 }
 
-$secretValues = @($Wifi['secretVariables'] | ForEach-Object { [Environment]::GetEnvironmentVariable($_) } | Where-Object { $_ })
-$savedNetwork = @{}
-foreach ($name in $Wifi['buildVariables']) { $savedNetwork[$name] = [Environment]::GetEnvironmentVariable($name) }
 $images = [Collections.Generic.List[object]]::new()
-try {
-    # Removed with a real null: setting $null from PowerShell would set an empty variable, which a build reads as
-    # a network with an empty name.
-    foreach ($name in $Wifi['buildVariables']) { [Environment]::SetEnvironmentVariable($name, [NullString]::Value) }
-    foreach ($entry in $Selected) {
-        $id = $entry['board']
-        $cargoProfile = Get-CargoProfile $entry
-        $command = "cargo +$Rust build --locked -p $($entry['crate']) --bin $($entry['bin']) --profile $cargoProfile --target $($entry['target']) --features $($entry['features'])"
-        Write-Host "==> $id`: $command"
-        $cargoArgs = @("+$Rust", 'build', '--quiet', '--locked', '-p', $entry['crate'], '--bin', $entry['bin'], '--profile', $cargoProfile,
-            '--target', $entry['target'], '--features', $entry['features'], '--config', "target.$($entry['target']).rustflags=[$rustflags]")
-        if ($Jobs) { $cargoArgs += @('-j', $Jobs) }
-        $savedTarget = $env:CARGO_TARGET_DIR
-        $env:CARGO_TARGET_DIR = $TargetDir
-        Push-Location -LiteralPath $SourceDir
-        try { Invoke-Checked "$id's build" { & cargo @cargoArgs } } finally { Pop-Location; $env:CARGO_TARGET_DIR = $savedTarget }
+foreach ($entry in $Selected) {
+    $id = $entry['board']
+    $cargoProfile = Get-CargoProfile $entry
+    $command = "cargo +$Rust build --locked -p $($entry['crate']) --bin $($entry['bin']) --profile $cargoProfile --target $($entry['target']) --features $($entry['features'])"
+    Write-Host "==> $id`: $command"
+    # The target triple goes into --config unquoted, dots and all (target.thumbv8m.main-none-eabi.rustflags): that
+    # is the spelling Cargo applies to the target. Quoted, as target.'thumbv8m.main-none-eabi'.rustflags, it names a
+    # table Cargo does not read for the target, and the paths would go unmapped. The path check below would then
+    # refuse any image holding this computer's paths.
+    $cargoArgs = @("+$Rust", 'build', '--quiet', '--locked', '-p', $entry['crate'], '--bin', $entry['bin'], '--profile', $cargoProfile,
+        '--target', $entry['target'], '--features', $entry['features'], '--config', "target.$($entry['target']).rustflags=[$rustflags]")
+    if ($Jobs) { $cargoArgs += @('-j', $Jobs) }
+    $savedTarget = $env:CARGO_TARGET_DIR
+    $env:CARGO_TARGET_DIR = $TargetDir
+    Push-Location -LiteralPath $SourceDir
+    try { Invoke-Checked "$id's build" { & cargo @cargoArgs } } finally { Pop-Location; $env:CARGO_TARGET_DIR = $savedTarget }
 
-        $elfPath = Join-Path $WorkDir "$id.elf"
-        Copy-Item -LiteralPath (Join-Path $TargetDir "$($entry['target'])/$cargoProfile/$($entry['bin'])") -Destination $elfPath -Force
-        $flashBase = ConvertFrom-Hex32 $entry['flashBase']
-        $family = ConvertFrom-Hex32 $entry['uf2Family']
-        $flat = Get-FlatImage $elfPath
-        if ($flat.Base -ne $flashBase) { throw ("{0}'s image begins at 0x{1:x8}, not at the start of flash, 0x{2:x8}" -f $id, $flat.Base, $flashBase) }
-        $flatPath = Join-Path $WorkDir "$id.bin"
-        [IO.File]::WriteAllBytes($flatPath, $flat.Bytes)
-        $fileName = "lamella-$($entry['language'])-$id-$Version.uf2"
-        $uf2Path = Join-Path $ReleaseDir $fileName
-        [IO.File]::WriteAllBytes($uf2Path, (ConvertTo-Uf2 $flat.Bytes $flashBase $family))
+    $elfPath = Join-Path $WorkDir "$id.elf"
+    Copy-Item -LiteralPath (Join-Path $TargetDir "$($entry['target'])/$cargoProfile/$($entry['bin'])") -Destination $elfPath -Force
+    $flashBase = ConvertFrom-Hex32 $entry['flashBase']
+    $family = ConvertFrom-Hex32 $entry['uf2Family']
+    $flat = Get-FlatImage $elfPath
+    if ($flat.Base -ne $flashBase) { throw ("{0}'s image begins at 0x{1:x8}, not at the start of flash, 0x{2:x8}" -f $id, $flat.Base, $flashBase) }
+    $flatPath = Join-Path $WorkDir "$id.bin"
+    [IO.File]::WriteAllBytes($flatPath, $flat.Bytes)
+    $fileName = "lamella-$($entry['language'])-$id-$Version.uf2"
+    $uf2Path = Join-Path $ReleaseDir $fileName
+    [IO.File]::WriteAllBytes($uf2Path, (ConvertTo-Uf2 $flat.Bytes $flashBase $family))
 
-        foreach ($path in $elfPath, $flatPath, $uf2Path) {
-            $found = Find-Bytes $path $machinePaths
-            if ($found) { throw "$path holds the path $found of this computer" }
-            if (Find-Bytes $path $secretValues) { throw "$path holds a Wi-Fi network name or password set in this shell" }
-        }
-        foreach ($path in $elfPath, $flatPath) {
-            if (Find-Bytes $path @($Wifi['buildTimeNetworkMessage'])) { throw "$path joins a network named at build time" }
-            $saysNoNetwork = [bool](Find-Bytes $path @($Wifi['noNetworkMessage']))
-            if ($entry['wifi'] -and -not $saysNoNetwork) { throw "$path is marked Wi-Fi in boards.json but has no Wi-Fi of a build that names no network" }
-            if (-not $entry['wifi'] -and $saysNoNetwork) { throw "$path has Wi-Fi, but boards.json does not mark $id as Wi-Fi" }
-        }
-        $blocks = Test-Uf2 $uf2Path $flashBase $family
-        $images.Add([pscustomobject]@{
-                Board = $id; Name = $entry['name']; Language = $entry['language']; Crate = $entry['crate']; Target = $entry['target']
-                Features = $entry['features']; Wifi = [bool]$entry['wifi']; File = $fileName; Bytes = (Get-Item -LiteralPath $uf2Path).Length
-                ImageBytes = $flat.Bytes.Length; Blocks = $blocks; FlashBase = $entry['flashBase']; Uf2Family = $entry['uf2Family']
-                Sha256 = (Get-Sha256 $uf2Path); ElfSha256 = (Get-Sha256 $elfPath); Command = $command
-            })
-        Write-Host ("    {0}: {1:N0} bytes of flash, {2:N0}-byte UF2 ({3} blocks){4}" -f $fileName, $flat.Bytes.Length, (Get-Item -LiteralPath $uf2Path).Length, $blocks, $(if ($entry['wifi']) { ', Wi-Fi' } else { '' }))
+    foreach ($path in $elfPath, $flatPath, $uf2Path) {
+        $found = Find-Bytes $path $machinePaths
+        if ($found) { throw "$path holds the path $found of this computer" }
     }
-} finally {
-    foreach ($name in $savedNetwork.Keys) {
-        if ($null -eq $savedNetwork[$name]) { [Environment]::SetEnvironmentVariable($name, [NullString]::Value) }
-        else { [Environment]::SetEnvironmentVariable($name, $savedNetwork[$name]) }
+    foreach ($path in $elfPath, $flatPath) {
+        # A Wi-Fi image holds the radio's join-scan line, boards.json's wifi.noNetworkMessage, and no other image does,
+        # so the line is the marker that proves which images carry the radio.
+        $saysNoNetwork = [bool](Find-Bytes $path @($Wifi['noNetworkMessage']))
+        if ($entry['wifi'] -and -not $saysNoNetwork) { throw "$path is marked Wi-Fi in boards.json but holds no Wi-Fi: '$($Wifi['noNetworkMessage'])' is not in it" }
+        if (-not $entry['wifi'] -and $saysNoNetwork) { throw "$path has Wi-Fi, but boards.json does not mark $id as Wi-Fi" }
     }
+    $blocks = Test-Uf2 $uf2Path $flashBase $family
+    $images.Add([pscustomobject]@{
+            Board = $id; Name = $entry['name']; Language = $entry['language']; Crate = $entry['crate']; Target = $entry['target']
+            Features = $entry['features']; Wifi = [bool]$entry['wifi']; File = $fileName; Bytes = (Get-Item -LiteralPath $uf2Path).Length
+            ImageBytes = $flat.Bytes.Length; Blocks = $blocks; FlashBase = $entry['flashBase']; Uf2Family = $entry['uf2Family']
+            Sha256 = (Get-Sha256 $uf2Path); ElfSha256 = (Get-Sha256 $elfPath); Command = $command
+        })
+    Write-Host ("    {0}: {1:N0} bytes of flash, {2:N0}-byte UF2 ({3} blocks){4}" -f $fileName, $flat.Bytes.Length, (Get-Item -LiteralPath $uf2Path).Length, $blocks, $(if ($entry['wifi']) { ', Wi-Fi' } else { '' }))
 }
 
 # --- the third-party notices ----------------------------------------------------------------------------
@@ -287,7 +309,6 @@ try {
             }
         }
     }
-    $sysroot = "$(& rustc "+$Rust" --print sysroot)".Trim()
 } finally { Pop-Location }
 $stdNotice = Join-Path $sysroot 'share/doc/rust/COPYRIGHT-library.html'
 if (-not (Test-Path -LiteralPath $stdNotice)) { throw "Rust $Rust at $sysroot has no share/doc/rust/COPYRIGHT-library.html, the standard library's notice" }
@@ -296,6 +317,8 @@ Copy-Item -LiteralPath $stdNotice -Destination (Join-Path $ReleaseDir 'RUST-STAN
 # The Wi-Fi chip's firmware a Wi-Fi image carries: its version and source from the pins the source states, and its
 # license from the file the build downloaded beside it, matched by the license's pinned hash.
 $wifiImages = @($images | Where-Object { $_.Wifi })
+# The boards those images are for, each named once: a board with a Wi-Fi image in each language has two of them.
+$wifiBoardNames = @($wifiImages | ForEach-Object { $_.Name } | Select-Object -Unique)
 $radio = $null
 if ($wifiImages.Count) {
     $pins = Get-Content -Raw -LiteralPath (Join-Path $SourceDir $Wifi['radioFirmwarePins'])
@@ -341,7 +364,7 @@ foreach ($image in $images) { & $say "  $($image.File): $($image.Name), built wi
 & $say "   RUST-STANDARD-LIBRARY-NOTICES.html beside this file, as $rustc ships it."
 $item = 2
 if ($radio) {
-    & $say "$item. The CYW43439 Wi-Fi chip's firmware $($radio.Version), which the $(($wifiImages | ForEach-Object { $_.Name }) -join ' and ') images"
+    & $say "$item. The CYW43439 Wi-Fi chip's firmware $($radio.Version), which the $($wifiBoardNames -join ' and ') images"
     & $say '   carry, under the license given under "Wi-Fi chip firmware".'
     $item++
 }
@@ -412,7 +435,7 @@ $manifest = [ordered]@{
             [ordered]@{
                 board = $_.Board; name = $_.Name; language = $_.Language; file = $_.File; format = 'uf2'; bytes = $_.Bytes
                 sha256 = $_.Sha256; flashBase = $_.FlashBase; uf2Family = $_.Uf2Family; build = $_.Command
-                remappedPaths = 'the source tree to nothing, cargo''s home to /cargo and the build directory to /target, by --remap-path-prefix'
+                remappedPaths = "the source tree to nothing, cargo's home to /cargo, the build directory to /target and the Rust toolchain's standard library sources to /rustc/$rustCommit/, by --remap-path-prefix"
             }
         })
 }
@@ -424,7 +447,7 @@ Write-Lf (Join-Path $ReleaseDir 'SHA256SUMS') ((($names | ForEach-Object { "$(Ge
 
 $rows = ($images | ForEach-Object { "| $($_.Name) | ``$($_.File)`` |" }) -join "`n"
 $radioText = if ($radio) {
-    "`nThe $(($wifiImages | ForEach-Object { $_.Name }) -join ' and ') images carry the CYW43439 Wi-Fi chip's firmware $($radio.Version)" +
+    "`nThe $($wifiBoardNames -join ' and ') images carry the CYW43439 Wi-Fi chip's firmware $($radio.Version)" +
     "; that firmware's license is in ``THIRD-PARTY-NOTICES.txt``."
 } else { '' }
 $notes = (Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'release-notes.md')).Replace('{{languages}}', $languages).

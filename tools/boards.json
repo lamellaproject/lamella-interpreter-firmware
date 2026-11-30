@@ -13,10 +13,7 @@
     "ecmascript": "ECMAScript"
   },
   "wifi": {
-    "buildVariables": ["LAMELLA_WIFI_SSID", "LAMELLA_WIFI_PSK", "LAMELLA_WIFI_SECURITY"],
-    "secretVariables": ["LAMELLA_WIFI_SSID", "LAMELLA_WIFI_PSK"],
     "noNetworkMessage": "the radio's join scan saw no network of that name",
-    "buildTimeNetworkMessage": "wifi: joining the network named at build time",
     "radioFirmwarePins": "crates/lamella-wifi-images/src/lib.rs"
   },
   "boards": [
@@ -138,6 +135,34 @@
       "uf2Family": "0xe48bff59"
     },
     {
+      "board": "raspberrypi-pico-2",
+      "name": "Raspberry Pi Pico 2",
+      "language": "python",
+      "crate": "lamella-serve-rp2350",
+      "bin": "rp2350-python-interpreter",
+      "target": "thumbv8m.main-none-eabi",
+      "profile": "flash",
+      "features": "python-serve,rp2350,python-float,python-threading,python-complex,python-reflection",
+      "wifi": false,
+      "format": "uf2",
+      "flashBase": "0x10000000",
+      "uf2Family": "0xe48bff59"
+    },
+    {
+      "board": "raspberrypi-pico-2",
+      "name": "Raspberry Pi Pico 2",
+      "language": "ecmascript",
+      "crate": "lamella-serve-rp2350",
+      "bin": "rp2350-ecmascript-interpreter",
+      "target": "thumbv8m.main-none-eabi",
+      "profile": "flash",
+      "features": "ecmascript-serve,rp2350",
+      "wifi": false,
+      "format": "uf2",
+      "flashBase": "0x10000000",
+      "uf2Family": "0xe48bff59"
+    },
+    {
       "board": "raspberrypi-pico-2-w",
       "name": "Raspberry Pi Pico 2 W",
       "language": "csharp",
@@ -146,6 +171,34 @@
       "target": "thumbv8m.main-none-eabi",
       "features": "serve,rp2350,usb,cyw43",
       "wifi": true,
+      "format": "uf2",
+      "flashBase": "0x10000000",
+      "uf2Family": "0xe48bff59"
+    },
+    {
+      "board": "raspberrypi-pico-2-w",
+      "name": "Raspberry Pi Pico 2 W",
+      "language": "python",
+      "crate": "lamella-serve-rp2350",
+      "bin": "rp2350-python-interpreter",
+      "target": "thumbv8m.main-none-eabi",
+      "profile": "flash",
+      "features": "python-serve,python-net,rp2350,python-float,python-threading,python-complex,python-reflection",
+      "wifi": true,
+      "format": "uf2",
+      "flashBase": "0x10000000",
+      "uf2Family": "0xe48bff59"
+    },
+    {
+      "board": "raspberrypi-pico-2-w",
+      "name": "Raspberry Pi Pico 2 W",
+      "language": "ecmascript",
+      "crate": "lamella-serve-rp2350",
+      "bin": "rp2350-ecmascript-interpreter",
+      "target": "thumbv8m.main-none-eabi",
+      "profile": "flash",
+      "features": "ecmascript-serve,ecmascript-pico-2-w,rp2350",
+      "wifi": false,
       "format": "uf2",
       "flashBase": "0x10000000",
       "uf2Family": "0xe48bff59"

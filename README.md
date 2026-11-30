@@ -30,7 +30,7 @@ As an example, to install a Lamella interpreter onto a Raspberry Pi Pico 2:
 release's tag).
 
 Build requirements:
-- PowerShell 7
+- PowerShell 7.2 or later
 - Git
 - Rust (through rustup)
 
